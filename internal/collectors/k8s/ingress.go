@@ -3,6 +3,7 @@ package k8s
 import (
 	"context"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,8 +36,10 @@ series. That case is reported as metricsEnabled=false, not as zero traffic.
 const (
 	ingressesPath = "/apis/networking.k8s.io/v1/ingresses"
 
-	// ingress-nginx serves healthz and metrics on the same port.
+	// ingress-nginx serves healthz and metrics on :10254; Traefik serves /ping
+	// and /metrics on its internal :9000 entrypoint.
 	ingressMetricsPort = 10254
+	traefikMetricsPort = 9000
 
 	// How many individual ingresses get their own time series. Same reasoning
 	// as topPodSeries: the per-ingress labels are unbounded over time, and the
@@ -54,6 +57,7 @@ const (
 	ingressControllerComponentLabel = "app.kubernetes.io/component"
 	ingressControllerName           = "ingress-nginx"
 	ingressControllerComponent      = "controller"
+	traefikControllerName           = "traefik"
 	ingressControllerVersionLabel   = "app.kubernetes.io/version"
 )
 
@@ -73,6 +77,29 @@ var ingressWanted = map[string]bool{
 	"nginx_ingress_controller_config_last_reload_successful":  true,
 	"nginx_ingress_controller_build_info":                     true,
 	"nginx_ingress_controller_orphan_ingress":                 true,
+}
+
+// traefikWanted is the series lifted out of Traefik's Prometheus exporter (:9000).
+var traefikWanted = map[string]bool{
+	"traefik_router_requests_total":                 true,
+	"traefik_router_requests_bytes_total":           true,
+	"traefik_router_responses_bytes_total":          true,
+	"traefik_router_request_duration_seconds_sum":   true,
+	"traefik_router_request_duration_seconds_count": true,
+	"traefik_open_connections":                      true,
+	"traefik_config_last_reload_success":            true,
+}
+
+func ingressControllerTarget(p Pod) (port int, wanted map[string]bool, ok bool) {
+	l := p.Metadata.Labels
+	if l[ingressControllerNameLabel] == ingressControllerName &&
+		l[ingressControllerComponentLabel] == ingressControllerComponent {
+		return ingressMetricsPort, ingressWanted, true
+	}
+	if l[ingressControllerNameLabel] == traefikControllerName {
+		return traefikMetricsPort, traefikWanted, true
+	}
+	return 0, nil, false
 }
 
 // ingressRouteState is one Ingress object plus whatever the controller has
@@ -151,9 +178,7 @@ func (c *Collector) collectIngress(ctx context.Context, pods []Pod, now time.Tim
 
 	var controllers []Pod
 	for _, p := range pods {
-		l := p.Metadata.Labels
-		if l[ingressControllerNameLabel] != ingressControllerName ||
-			l[ingressControllerComponentLabel] != ingressControllerComponent {
+		if _, _, ok := ingressControllerTarget(p); !ok {
 			continue
 		}
 		if p.Status.PodIP == "" || p.Status.Phase != "Running" {
@@ -182,13 +207,14 @@ func (c *Collector) collectIngress(ctx context.Context, pods []Pod, now time.Tim
 	sem := make(chan struct{}, cnpgScrapeConcurrency)
 	var wg sync.WaitGroup
 	for i, p := range controllers {
+		port, wanted, _ := ingressControllerTarget(p)
 		wg.Add(1)
-		go func(i int, ip string) {
+		go func(i int, ip string, port int, wanted map[string]bool) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results[i], errs[i] = c.scrapeExporter(ctx, ip, ingressMetricsPort, ingressWanted)
-		}(i, p.Status.PodIP)
+			results[i], errs[i] = c.scrapeExporter(ctx, ip, port, wanted)
+		}(i, p.Status.PodIP, port, wanted)
 	}
 	wg.Wait()
 
@@ -294,6 +320,44 @@ func (c *Collector) collectIngress(ctx context.Context, pods []Pod, now time.Tim
 			case "nginx_ingress_controller_request_duration_seconds_count":
 				st.MetricsEnabled = true
 				curOf(ingressKey(s.Labels)).durationCnt += s.Value
+			case "traefik_config_last_reload_success":
+				st.MetricsEnabled = true
+				ok := s.Value > 0
+				st.ConfigReloadOK = &ok
+			case "traefik_open_connections":
+				st.MetricsEnabled = true
+				if st.ConnectionsActive == nil {
+					st.ConnectionsActive = ptrFloat(0)
+				}
+				*st.ConnectionsActive += s.Value
+			case "traefik_router_requests_total":
+				st.MetricsEnabled = true
+				if k := traefikRouterIngressKey(s.Labels["router"], ingresses); k != "" {
+					curOf(k).requests += s.Value
+					if strings.HasPrefix(s.Labels["code"], "5") {
+						curOf(k).errors += s.Value
+					}
+				}
+			case "traefik_router_requests_bytes_total":
+				st.MetricsEnabled = true
+				if k := traefikRouterIngressKey(s.Labels["router"], ingresses); k != "" {
+					curOf(k).bytesIn += s.Value
+				}
+			case "traefik_router_responses_bytes_total":
+				st.MetricsEnabled = true
+				if k := traefikRouterIngressKey(s.Labels["router"], ingresses); k != "" {
+					curOf(k).bytesOut += s.Value
+				}
+			case "traefik_router_request_duration_seconds_sum":
+				st.MetricsEnabled = true
+				if k := traefikRouterIngressKey(s.Labels["router"], ingresses); k != "" {
+					curOf(k).durationSum += s.Value
+				}
+			case "traefik_router_request_duration_seconds_count":
+				st.MetricsEnabled = true
+				if k := traefikRouterIngressKey(s.Labels["router"], ingresses); k != "" {
+					curOf(k).durationCnt += s.Value
+				}
 			}
 		}
 		if st.MetricsEnabled {
@@ -410,12 +474,87 @@ func ingressKey(l map[string]string) string {
 	return l["namespace"] + "|" + l["ingress"]
 }
 
+// traefikRouterIngressKey maps a Traefik Prometheus router label back to
+// "<namespace>|<ingress>". Internal routers (ping@internal, prometheus@internal)
+// return "".
+//
+// Supports:
+//   - Traefik's kubernetesingressnginx provider:
+//     "<ns>-<len(ns)>-<ingress>-<len(ingress)>-rule-...[@kubernetesingressnginx]"
+//   - Traefik's standard kubernetesingress provider:
+//     "<ns>-<ingress>-<hash>[@kubernetes]" (matched against known Ingresses)
+func traefikRouterIngressKey(router string, ingresses []Ingress) string {
+	base, provider, _ := strings.Cut(router, "@")
+	if provider == "internal" || base == "" {
+		return ""
+	}
+	if ns, name, ok := parseTraefikLenRouter(base); ok {
+		return ns + "|" + name
+	}
+	bestLen := -1
+	bestKey := ""
+	for _, ing := range ingresses {
+		prefix := ing.Metadata.Namespace + "-" + ing.Metadata.Name
+		if base == prefix || strings.HasPrefix(base, prefix+"-") {
+			if len(prefix) > bestLen {
+				bestLen = len(prefix)
+				bestKey = ing.Metadata.Namespace + "|" + ing.Metadata.Name
+			}
+		}
+	}
+	return bestKey
+}
+
+func parseTraefikLenRouter(s string) (ns, name string, ok bool) {
+	for i := 1; i < len(s); i++ {
+		if s[i] != '-' {
+			continue
+		}
+		j := i + 1
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		if j == i+1 || j >= len(s) || s[j] != '-' {
+			continue
+		}
+		n, err := strconv.Atoi(s[i+1 : j])
+		if err != nil || n != i {
+			continue
+		}
+		rest := s[j+1:]
+		for k := 1; k < len(rest); k++ {
+			if rest[k] != '-' {
+				continue
+			}
+			m := k + 1
+			for m < len(rest) && rest[m] >= '0' && rest[m] <= '9' {
+				m++
+			}
+			if m == k+1 || (m < len(rest) && rest[m] != '-') {
+				continue
+			}
+			nl, err := strconv.Atoi(rest[k+1 : m])
+			if err != nil || nl != k {
+				continue
+			}
+			tail := ""
+			if m < len(rest) {
+				tail = rest[m+1:]
+			}
+			if tail == "" || strings.HasPrefix(tail, "rule-") || strings.HasPrefix(tail, "tls") {
+				return s[:i], rest[:k], true
+			}
+		}
+	}
+	return "", "", false
+}
+
 // topIngresses returns the n busiest by bytes moved, so the per-ingress series
 // budget is spent on the routes anyone would look at.
 func topIngresses(routes []ingressRouteState, n int) []ingressRouteState {
 	measured := make([]ingressRouteState, 0, len(routes))
 	for _, r := range routes {
-		if r.BytesInPerSecond != nil || r.BytesOutPerSecond != nil {
+		if r.BytesInPerSecond != nil || r.BytesOutPerSecond != nil || r.RequestsPerSecond != nil {
 			measured = append(measured, r)
 		}
 	}

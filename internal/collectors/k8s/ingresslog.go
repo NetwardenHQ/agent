@@ -77,9 +77,9 @@ type logFollowers struct {
 }
 
 type follower struct {
-	pod, container string
-	podStart       time.Time
-	cancel         context.CancelFunc
+	namespace, pod, container string
+	podStart                  time.Time
+	cancel                    context.CancelFunc
 
 	mu        sync.Mutex
 	up        bool
@@ -112,18 +112,29 @@ func newLogFollowers(client *Client, namespace string, tracker *edgeTracker, own
 func (f *logFollowers) Stop() { f.cancel() }
 
 func isIngressController(p Pod, namespace string) bool {
-	l := p.Metadata.Labels
-	return p.Metadata.Namespace == namespace && p.Status.Phase == "Running" &&
-		l[ingressControllerNameLabel] == ingressControllerName && l[ingressControllerComponentLabel] == ingressControllerComponent
+	if p.Metadata.Namespace != namespace || p.Status.Phase != "Running" {
+		return false
+	}
+	_, _, ok := ingressControllerTarget(p)
+	return ok
 }
 
 // Reconcile starts a follower for every running controller replica in the
-// namespace and stops the ones whose replica is gone.
+// namespace and stops the ones whose replica is gone. When the default
+// "ingress-nginx" namespace has no controller pods, it falls back to "ingress"
+// so a cluster running Traefik there is followed without manual reconfiguration.
 func (f *logFollowers) Reconcile(pods []Pod) {
 	want := map[string]Pod{}
 	for _, p := range pods {
 		if isIngressController(p, f.namespace) {
 			want[p.Metadata.Name] = p
+		}
+	}
+	if len(want) == 0 && f.namespace == ingressControllerName {
+		for _, p := range pods {
+			if isIngressController(p, "ingress") {
+				want[p.Metadata.Name] = p
+			}
 		}
 	}
 	f.mu.Lock()
@@ -144,7 +155,7 @@ func (f *logFollowers) Reconcile(pods []Pod) {
 		}
 		start, _ := time.Parse(time.RFC3339, p.Status.StartTime)
 		ctx, cancel := context.WithCancel(f.ctx)
-		fl := &follower{pod: name, container: container, podStart: start, cancel: cancel, downSince: f.now()}
+		fl := &follower{namespace: p.Metadata.Namespace, pod: name, container: container, podStart: start, cancel: cancel, downSince: f.now()}
 		f.followers[name] = fl
 		go f.follow(ctx, fl)
 	}
@@ -193,7 +204,7 @@ func (f *logFollowers) resumeFrom(fl *follower) time.Time {
 func (f *logFollowers) follow(ctx context.Context, fl *follower) {
 	backoff := f.retryMin
 	for ctx.Err() == nil {
-		rc, err := f.client.FollowLog(ctx, f.namespace, fl.pod, fl.container, f.resumeFrom(fl))
+		rc, err := f.client.FollowLog(ctx, fl.namespace, fl.pod, fl.container, f.resumeFrom(fl))
 		if err != nil {
 			if ctx.Err() != nil {
 				return

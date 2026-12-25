@@ -3,6 +3,7 @@ package k8s
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"regexp"
 	"strconv"
@@ -86,6 +87,32 @@ type accessJSON struct {
 	RequestID    *string `json:"request_id"`
 }
 
+// traefikAccessJSON mirrors Traefik's JSON access log format.
+type traefikAccessJSON struct {
+	StartUTC              *string `json:"StartUTC"`
+	Time                  *string `json:"time"`
+	ClientHost            *string `json:"ClientHost"`
+	RealIP                *string `json:"request_X-Real-Ip"`
+	Method                *string `json:"RequestMethod"`
+	Host                  *string `json:"RequestHost"`
+	Path                  *string `json:"RequestPath"`
+	Protocol              *string `json:"RequestProtocol"`
+	Status                *int    `json:"DownstreamStatus"`
+	Bytes                 *int64  `json:"DownstreamContentSize"`
+	UserAgent             *string `json:"request_User-Agent"`
+	ContentType           *string `json:"request_Content-Type"`
+	DownstreamContentType *string `json:"downstream_Content-Type"`
+	OriginContentType     *string `json:"origin_Content-Type"`
+	NextAction            *string `json:"request_Next-Action"`
+	RSC                   *string `json:"request_Rsc"`
+	CfRay                 *string `json:"request_Cf-Ray"`
+	IngressNamespace      *string `json:"KubernetesIngressNamespace"`
+	IngressName           *string `json:"KubernetesIngressName"`
+	ServiceNamespace      *string `json:"KubernetesServiceNamespace"`
+	ServiceName           *string `json:"ServiceName"`
+	RequestCount          *int64  `json:"RequestCount"`
+}
+
 // The controller's default log-format-upstream:
 //
 //	$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent
@@ -130,11 +157,26 @@ func ParseAccessLine(line []byte) (AccessLine, bool) {
 }
 
 // IsControllerMessage reports lines the controller writes to the same stream
-// that are not requests: nginx's error log and the controller's own klog
-// output. They are skipped, not counted as unparsed.
+// that are not requests: nginx's error log, klog output, and Traefik's own
+// non-access JSON log records. They are skipped, not counted as unparsed.
 func IsControllerMessage(line []byte) bool {
 	_, line = splitLogTimestamp(bytes.TrimRight(line, "\r\n"))
-	return nginxErrorLine.Match(line) || klogLine.Match(line)
+	if nginxErrorLine.Match(line) || klogLine.Match(line) {
+		return true
+	}
+	if len(line) > 0 && line[0] == '{' {
+		var meta struct {
+			Level            *string `json:"level"`
+			Status           *string `json:"status"`
+			DownstreamStatus *int    `json:"DownstreamStatus"`
+			RequestMethod    *string `json:"RequestMethod"`
+		}
+		if json.Unmarshal(line, &meta) == nil && meta.Level != nil &&
+			meta.Status == nil && meta.DownstreamStatus == nil && meta.RequestMethod == nil {
+			return true
+		}
+	}
+	return false
 }
 
 var (
@@ -167,6 +209,9 @@ func parseJSONAccess(line []byte) (AccessLine, bool) {
 	var j accessJSON
 	if err := json.Unmarshal(line, &j); err != nil {
 		return AccessLine{}, false
+	}
+	if j.IP == nil && j.Method == nil {
+		return parseTraefikJSONAccess(line)
 	}
 	if j.IP == nil || j.Method == nil || j.Path == nil || j.Status == nil || j.Bytes == nil {
 		return AccessLine{}, false
@@ -204,6 +249,80 @@ func parseJSONAccess(line []byte) (AccessLine, bool) {
 	}
 	if l.Status, l.Bytes, ok = statusAndBytes(*j.Status, *j.Bytes); !ok {
 		return AccessLine{}, false
+	}
+	return l, true
+}
+
+func parseTraefikJSONAccess(line []byte) (AccessLine, bool) {
+	var j traefikAccessJSON
+	if err := json.Unmarshal(line, &j); err != nil {
+		return AccessLine{}, false
+	}
+	if j.Method == nil || j.Path == nil || j.Status == nil || j.Bytes == nil {
+		return AccessLine{}, false
+	}
+	if *j.Status < 100 || *j.Status > 599 || *j.Bytes < 0 {
+		return AccessLine{}, false
+	}
+	rawIP := value(j.RealIP)
+	if rawIP == "" {
+		rawIP = value(j.ClientHost)
+	}
+	ip, ok := clientAddress(rawIP)
+	if !ok {
+		return AccessLine{}, false
+	}
+	m, ok := method(*j.Method)
+	if !ok {
+		return AccessLine{}, false
+	}
+	p, ok := requestPath(*j.Path)
+	if !ok {
+		return AccessLine{}, false
+	}
+	respType := value(j.DownstreamContentType)
+	if respType == "" {
+		respType = value(j.OriginContentType)
+	}
+	ns := value(j.IngressNamespace)
+	if ns == "" {
+		ns = value(j.ServiceNamespace)
+	}
+	reqID := value(j.CfRay)
+	if reqID == "" && j.StartUTC != nil && j.RequestCount != nil {
+		reqID = fmt.Sprintf("%s#%d", *j.StartUTC, *j.RequestCount)
+	}
+	l := AccessLine{
+		IP:           ip,
+		Method:       m,
+		Host:         value(j.Host),
+		Path:         p,
+		Protocol:     value(j.Protocol),
+		Status:       *j.Status,
+		Bytes:        *j.Bytes,
+		UserAgent:    value(j.UserAgent),
+		ContentType:  value(j.ContentType),
+		ResponseType: respType,
+		NextAction:   value(j.NextAction),
+		RSC:          value(j.RSC),
+		Namespace:    ns,
+		Ingress:      value(j.IngressName),
+		Upstream:     value(j.ServiceName),
+		RequestID:    reqID,
+		Full:         j.Host != nil,
+	}
+	if j.StartUTC != nil {
+		t, err := time.Parse(time.RFC3339Nano, *j.StartUTC)
+		if err != nil {
+			return AccessLine{}, false
+		}
+		l.Time = t
+	} else if j.Time != nil {
+		t, err := time.Parse(time.RFC3339, *j.Time)
+		if err != nil {
+			return AccessLine{}, false
+		}
+		l.Time = t
 	}
 	return l, true
 }
