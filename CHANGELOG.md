@@ -5,6 +5,25 @@ All notable changes to the Netwarden Agent will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.0] - 2026-12-25
+
+### Added
+- Kubernetes ingress monitoring for Traefik alongside ingress-nginx:
+  - scrapes Traefik Prometheus metrics (`traefik_router_requests_total`,
+    `traefik_router_requests_bytes_total`, `traefik_router_responses_bytes_total`,
+    `traefik_router_request_duration_seconds_sum`/`_count`, `traefik_open_connections`, and
+    `traefik_config_last_reload_success` on the metrics port, default `9000`) and emits the same
+    `k8s_ingress_*` request rate, error rate, throughput, connection, reload, and latency series
+    per Ingress, mapping both `@kubernetesingressnginx` length-encoded router names and
+    `@kubernetes` routers back to their Kubernetes namespace and Ingress while ignoring `@internal`
+    routers;
+  - parses Traefik JSON access logs for attack detection (`k8s_enable_ingress_logs`), preferring
+    `request_X-Real-Ip` over `ClientHost` for client attribution, reading `RequestMethod`,
+    `RequestHost`, `RequestPath`, `DownstreamStatus`, and `DownstreamContentSize`, and skipping
+    Traefik's non-access JSON controller log records so they are not counted as unparsed lines;
+  - automatically discovers Traefik controller pods across namespaces (including `ingress`) when
+    no pods match the default `ingress-nginx` namespace.
+
 ## [3.8.0] - 2026-11-25
 
 ### Added
